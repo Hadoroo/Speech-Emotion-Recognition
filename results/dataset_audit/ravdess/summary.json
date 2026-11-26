@@ -1,0 +1,67 @@
+{
+  "dataset": "RAVDESS",
+  "dataset_directory": "C:\\Personal\\coding\\S2\\hadi_thesis\\dataset\\ravdess",
+  "total_audio_files": 1440,
+  "readable_audio_files": 1440,
+  "unreadable_audio_files": 0,
+  "standard_filename_count": 1440,
+  "nonstandard_filename_count": 0,
+  "unique_actor_ids_from_filenames": 24,
+  "actor_ids_from_filenames": [
+    "01",
+    "02",
+    "03",
+    "04",
+    "05",
+    "06",
+    "07",
+    "08",
+    "09",
+    "10",
+    "11",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16",
+    "17",
+    "18",
+    "19",
+    "20",
+    "21",
+    "22",
+    "23",
+    "24"
+  ],
+  "duration_seconds": {
+    "min": 2.9362708333333334,
+    "max": 5.2719375,
+    "mean": 3.7006648148148074
+  },
+  "sample_rate_counts_hz": {
+    "48000": 1440
+  },
+  "emotion_counts": {
+    "angry": 192,
+    "calm": 192,
+    "disgust": 192,
+    "fearful": 192,
+    "happy": 192,
+    "neutral": 96,
+    "sad": 192,
+    "surprised": 192
+  },
+  "vocal_channel_counts": {
+    "speech": 1440
+  },
+  "modality_counts": {
+    "audio_only": 1440
+  },
+  "files_with_read_errors": [],
+  "notes": [
+    "Emotion and actor information are parsed from filenames.",
+    "No audio preprocessing or feature extraction was performed.",
+    "Filename counts do not prove that every expected file is present.",
+    "Dataset completeness requires comparison with the official inventory."
+  ]
+}
