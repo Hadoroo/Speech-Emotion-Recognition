@@ -1,0 +1,3 @@
+﻿dataset,feature_type,folder,npz_files_found,expected_utterances,count_difference_vs_expected,load_or_shape_errors,wrong_shape_files,files_with_nan,files_with_inf,valid_finite_288d_files,dimensions_audited,near_constant_dimensions_std_lt_1e-8
+CREMAD,MFCC,C:\Personal\coding\S2\tesis\dataset\features\statistic\full\MFCC\CREMAD,7442,7442,0,0,0,0,0,7442,288,0
+CREMAD,MFMC,C:\Personal\coding\S2\tesis\dataset\features\statistic\full\MFMC\CREMAD,7442,7442,0,0,0,0,0,7442,288,0

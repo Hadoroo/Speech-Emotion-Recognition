@@ -60,21 +60,34 @@ def read_manifest(csv_path: Path) -> list[dict[str, str]]:
     return rows
 
 
-def validate_train_test(train_rows, test_rows) -> None:
-    train_ids = {row["utterance_id"] for row in train_rows}
-    test_ids = {row["utterance_id"] for row in test_rows}
-    overlap = train_ids & test_ids
-    if overlap:
-        raise ValueError(
-            f"Data leakage: {len(overlap)} utterance ada di train dan test. "
-            f"Contoh: {sorted(overlap)[:5]}"
-        )
+def validate_splits(train_rows, eval_rows, test_rows) -> None:
+    """Pastikan tidak ada utterance yang muncul pada lebih dari satu subset."""
+    split_rows = {
+        "train": train_rows,
+        "eval": eval_rows,
+        "test": test_rows,
+    }
+    split_ids = {
+        name: {row["utterance_id"] for row in rows}
+        for name, rows in split_rows.items()
+    }
+
+    names = list(split_ids)
+    for i, first in enumerate(names):
+        for second in names[i + 1:]:
+            overlap = split_ids[first] & split_ids[second]
+            if overlap:
+                raise ValueError(
+                    f"Data leakage: {len(overlap)} utterance ada di "
+                    f"{first} dan {second}. Contoh: {sorted(overlap)[:5]}"
+                )
 
 
-def make_label_mapping(train_rows, test_rows):
+def make_label_mapping(train_rows, eval_rows, test_rows):
+    """Buat pemetaan label konsisten berdasarkan seluruh subset."""
     class_names = sorted(
-        {row["emotion"] for row in train_rows}
-        | {row["emotion"] for row in test_rows}
+        {row["emotion"] for rows in (train_rows, eval_rows, test_rows)
+         for row in rows}
     )
     if len(class_names) < 2:
         raise ValueError(f"Jumlah kelas kurang dari dua: {class_names}")
@@ -265,6 +278,41 @@ def segmented_collate(batch):
 # API utama
 # ---------------------------------------------------------------------
 
+def _build_loader(
+    feature_lists,
+    labels,
+    feature_mode: str,
+    batch_size: int,
+    num_workers: int,
+    shuffle: bool,
+):
+    """Bangun DataLoader untuk full atau segmented features."""
+    if feature_mode == "full":
+        arrays = tuple(
+            np.stack(items).astype(np.float32) for items in feature_lists
+        ) + (labels,)
+        dataset = TensorDataset(*(torch.from_numpy(x) for x in arrays))
+        return DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            num_workers=num_workers,
+            pin_memory=torch.cuda.is_available(),
+            drop_last=False,
+        )
+
+    dataset = SegmentedFeatureDataset(feature_lists, labels)
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=torch.cuda.is_available(),
+        collate_fn=segmented_collate,
+        drop_last=False,
+    )
+
+
 def create_dataloaders(
     feature_types: Sequence[str],
     feature_mode: str,
@@ -275,6 +323,23 @@ def create_dataloaders(
     feature_root: Path = DEFAULT_FEATURE_ROOT,
     num_workers: int = 0,
 ):
+    """
+    Membuat train, eval, dan test DataLoader.
+
+    Manifest yang dibaca:
+      splits/{DATASET}/{STRATEGY}/train.csv
+      splits/{DATASET}/{STRATEGY}/eval.csv
+      splits/{DATASET}/{STRATEGY}/test.csv
+
+    Standardizer di-fit hanya dari train.csv, kemudian diterapkan ke eval
+    dan test. Return:
+      train_loader, eval_loader, test_loader, metadata
+
+    Format batch:
+      full:      (*feature_tensors, labels)
+      segmented: (*flattened_feature_tensors, segment_labels, group_ids,
+                  num_utterances)
+    """
     if isinstance(feature_types, str):
         feature_types = [feature_types]
     feature_types = [name.upper() for name in feature_types]
@@ -289,122 +354,132 @@ def create_dataloaders(
     strategy = strategy.lower()
 
     if feature_mode not in SUPPORTED_FEATURE_MODES:
-        raise ValueError(f"feature_mode harus salah satu dari {SUPPORTED_FEATURE_MODES}")
+        raise ValueError(
+            f"feature_mode harus salah satu dari {SUPPORTED_FEATURE_MODES}"
+        )
     if dataset not in SUPPORTED_DATASETS:
         raise ValueError(f"dataset harus salah satu dari {SUPPORTED_DATASETS}")
     if strategy not in SUPPORTED_STRATEGIES:
         raise ValueError(f"strategy harus salah satu dari {SUPPORTED_STRATEGIES}")
     if batch_size < 1:
         raise ValueError("batch_size harus minimal 1.")
+    if num_workers < 0:
+        raise ValueError("num_workers tidak boleh negatif.")
 
     split_dir = Path(split_root) / dataset / strategy
     train_rows = read_manifest(split_dir / "train.csv")
+    eval_rows = read_manifest(split_dir / "eval.csv")
     test_rows = read_manifest(split_dir / "test.csv")
-    validate_train_test(train_rows, test_rows)
+    validate_splits(train_rows, eval_rows, test_rows)
 
-    class_names, label_to_id = make_label_mapping(train_rows, test_rows)
+    class_names, label_to_id = make_label_mapping(
+        train_rows, eval_rows, test_rows
+    )
     feature_root = Path(feature_root)
 
-    train_feature_lists = []
-    test_feature_lists = []
-    y_train = None
-    y_test = None
+    rows_by_split = {
+        "train": train_rows,
+        "eval": eval_rows,
+        "test": test_rows,
+    }
+    feature_lists_by_split = {
+        split_name: [] for split_name in rows_by_split
+    }
+    labels_by_split = {}
     scaler_metadata = {}
 
     for feature_type in feature_types:
-        train_features, current_y_train = load_feature_collection(
-            train_rows, feature_type, dataset, feature_mode,
-            feature_root, label_to_id
-        )
-        test_features, current_y_test = load_feature_collection(
-            test_rows, feature_type, dataset, feature_mode,
-            feature_root, label_to_id
-        )
+        loaded_features = {}
+        loaded_labels = {}
 
-        if y_train is None:
-            y_train = current_y_train
-            y_test = current_y_test
-        elif not np.array_equal(y_train, current_y_train) or not np.array_equal(
-            y_test, current_y_test
-        ):
-            raise RuntimeError("Urutan label antar jenis fitur tidak konsisten.")
+        for split_name, rows in rows_by_split.items():
+            features, labels = load_feature_collection(
+                rows,
+                feature_type,
+                dataset,
+                feature_mode,
+                feature_root,
+                label_to_id,
+            )
+            loaded_features[split_name] = features
+            loaded_labels[split_name] = labels
+
+        # Urutan label harus identik untuk semua jenis fitur.
+        if labels_by_split:
+            for split_name in rows_by_split:
+                if not np.array_equal(
+                    labels_by_split[split_name], loaded_labels[split_name]
+                ):
+                    raise RuntimeError(
+                        f"Urutan label antar jenis fitur tidak konsisten "
+                        f"pada subset {split_name}."
+                    )
+        else:
+            labels_by_split = loaded_labels
+
+        # Validasi dimensi dilakukan lintas train/eval/test.
+        all_features = [
+            item
+            for split_name in rows_by_split
+            for item in loaded_features[split_name]
+        ]
 
         if feature_mode == "full":
-            train_shapes = {x.shape for x in train_features}
-            test_shapes = {x.shape for x in test_features}
-            if len(train_shapes | test_shapes) != 1:
+            all_shapes = {x.shape for x in all_features}
+            if len(all_shapes) != 1:
                 raise ValueError(
                     f"Dimensi {feature_type} tidak konsisten: "
-                    f"{sorted(train_shapes | test_shapes)}"
+                    f"{sorted(all_shapes)}"
                 )
-            mean, std = fit_full_standardizer(train_features)
+            mean, std = fit_full_standardizer(loaded_features["train"])
         else:
-            train_dims = {x.shape[1] for x in train_features}
-            test_dims = {x.shape[1] for x in test_features}
-            if len(train_dims | test_dims) != 1:
+            all_dims = {x.shape[1] for x in all_features}
+            if len(all_dims) != 1:
                 raise ValueError(
                     f"Dimensi fitur segmented {feature_type} tidak konsisten: "
-                    f"{train_dims | test_dims}"
+                    f"{all_dims}"
                 )
-            mean, std = fit_segmented_standardizer(train_features)
+            mean, std = fit_segmented_standardizer(
+                loaded_features["train"]
+            )
 
-        train_features = [
-            apply_standardizer(x, mean, std) for x in train_features
-        ]
-        test_features = [
-            apply_standardizer(x, mean, std) for x in test_features
-        ]
+        # Gunakan scaler train untuk ketiga subset.
+        for split_name in rows_by_split:
+            normalized = [
+                apply_standardizer(x, mean, std)
+                for x in loaded_features[split_name]
+            ]
+            feature_lists_by_split[split_name].append(normalized)
 
-        train_feature_lists.append(train_features)
-        test_feature_lists.append(test_features)
-        scaler_metadata[feature_type] = {"mean": mean, "std": std}
+        scaler_metadata[feature_type] = {
+            "mean": mean,
+            "std": std,
+        }
 
-    if feature_mode == "full":
-        train_arrays = tuple(
-            np.stack(items).astype(np.float32) for items in train_feature_lists
-        ) + (y_train,)
-        test_arrays = tuple(
-            np.stack(items).astype(np.float32) for items in test_feature_lists
-        ) + (y_test,)
-
-        train_loader = DataLoader(
-            TensorDataset(*(torch.from_numpy(x) for x in train_arrays)),
-            batch_size=batch_size,
-            shuffle=True,
-            num_workers=num_workers,
-            pin_memory=torch.cuda.is_available(),
-            drop_last=False,
-        )
-        test_loader = DataLoader(
-            TensorDataset(*(torch.from_numpy(x) for x in test_arrays)),
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-            pin_memory=torch.cuda.is_available(),
-            drop_last=False,
-        )
-    else:
-        train_dataset = SegmentedFeatureDataset(train_feature_lists, y_train)
-        test_dataset = SegmentedFeatureDataset(test_feature_lists, y_test)
-
-        train_loader = DataLoader(
-            train_dataset,
-            batch_size=batch_size,
-            shuffle=True,
-            num_workers=num_workers,
-            pin_memory=torch.cuda.is_available(),
-            collate_fn=segmented_collate,
-            drop_last=False,
-        )
-        test_loader = DataLoader(
-            test_dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-            pin_memory=torch.cuda.is_available(),
-            collate_fn=segmented_collate,
-            drop_last=False,
-        )
+    train_loader = _build_loader(
+        feature_lists_by_split["train"],
+        labels_by_split["train"],
+        feature_mode,
+        batch_size,
+        num_workers,
+        shuffle=True,
+    )
+    eval_loader = _build_loader(
+        feature_lists_by_split["eval"],
+        labels_by_split["eval"],
+        feature_mode,
+        batch_size,
+        num_workers,
+        shuffle=False,
+    )
+    test_loader = _build_loader(
+        feature_lists_by_split["test"],
+        labels_by_split["test"],
+        feature_mode,
+        batch_size,
+        num_workers,
+        shuffle=False,
+    )
 
     metadata = {
         "feature_types": feature_types,
@@ -414,10 +489,12 @@ def create_dataloaders(
         "class_names": class_names,
         "label_to_id": label_to_id,
         "train_size": len(train_rows),
+        "eval_size": len(eval_rows),
         "test_size": len(test_rows),
+        "train_full_size": len(train_rows) + len(eval_rows),
         "scaler": scaler_metadata,
     }
-    return train_loader, test_loader, metadata
+    return train_loader, eval_loader, test_loader, metadata
 
 
 # ---------------------------------------------------------------------
@@ -425,18 +502,24 @@ def create_dataloaders(
 # ---------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(description="Smoke test universal SER DataLoader.")
-    parser.add_argument("--features", nargs="+", required=True,
-                        help="Contoh: MFCC atau MFCC MFMC")
+    parser = argparse.ArgumentParser(
+        description="Smoke test universal SER DataLoader (train/eval/test)."
+    )
+    parser.add_argument(
+        "--features", nargs="+", required=True,
+        help="Contoh: MFCC atau MFCC MFMC"
+    )
     parser.add_argument("--mode", choices=SUPPORTED_FEATURE_MODES, default="full")
     parser.add_argument("--dataset", choices=SUPPORTED_DATASETS, default="CREMAD")
-    parser.add_argument("--strategy", choices=SUPPORTED_STRATEGIES, default="random")
+    parser.add_argument(
+        "--strategy", choices=SUPPORTED_STRATEGIES, default="random"
+    )
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--split-root", type=Path, default=DEFAULT_SPLIT_ROOT)
     parser.add_argument("--feature-root", type=Path, default=DEFAULT_FEATURE_ROOT)
     args = parser.parse_args()
 
-    train_loader, test_loader, metadata = create_dataloaders(
+    train_loader, eval_loader, test_loader, metadata = create_dataloaders(
         feature_types=args.features,
         feature_mode=args.mode,
         dataset=args.dataset,
@@ -453,11 +536,15 @@ def main():
     print(f"Strategy : {metadata['strategy']}")
     print(f"Classes  : {metadata['class_names']}")
     print(f"Train    : {metadata['train_size']} utterances")
+    print(f"Eval     : {metadata['eval_size']} utterances")
     print(f"Test     : {metadata['test_size']} utterances")
-    print(f"Batches  : train={len(train_loader)}, test={len(test_loader)}")
+    print(
+        f"Batches  : train={len(train_loader)}, "
+        f"eval={len(eval_loader)}, test={len(test_loader)}"
+    )
 
     batch = next(iter(train_loader))
-    print("Batch tensor shapes:")
+    print("Train batch tensor shapes:")
     for index, tensor in enumerate(batch):
         if torch.is_tensor(tensor):
             print(f"  item_{index}: {tuple(tensor.shape)}")

@@ -1,0 +1,29 @@
+{
+    "experiment": "a0c",
+    "feature_types": [
+        "MFCC",
+        "MFMC"
+    ],
+    "feature_mode": "full",
+    "dataset": "CREMAD",
+    "strategy": "speaker_independent",
+    "class_names": [
+        "anger",
+        "disgust",
+        "fear",
+        "happy",
+        "neutral",
+        "sad"
+    ],
+    "train_size": 5166,
+    "test_size": 2276,
+    "test_accuracy": 0.47056239015817225,
+    "test_macro_f1": 0.464520816864105,
+    "epochs": 100,
+    "batch_size": 64,
+    "optimizer": "Adam",
+    "learning_rate": 0.001,
+    "weight_decay": 0.0001,
+    "seed": 42,
+    "device": "cuda"
+}

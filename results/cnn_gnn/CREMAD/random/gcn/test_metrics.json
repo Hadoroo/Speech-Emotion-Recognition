@@ -1,0 +1,9 @@
+{
+  "selected_epoch": 37,
+  "best_eval_macro_f1": 0.4479934101665988,
+  "test_loss": 1.4880971545816482,
+  "test_accuracy": 0.45723242274966414,
+  "test_macro_f1": 0.4525176764457756,
+  "test_weighted_f1": 0.45425179286368284,
+  "test_utterances": 2233
+}

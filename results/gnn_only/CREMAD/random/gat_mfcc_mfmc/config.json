@@ -1,0 +1,41 @@
+{
+  "model": "statistical_features_to_graph_to_gnn",
+  "cnn_used": false,
+  "dataset": "CREMAD",
+  "strategy": "random",
+  "gnn_type": "gat",
+  "feature_types": [
+    "MFCC",
+    "MFMC"
+  ],
+  "feature_fusion": "concatenation_per_segment_node",
+  "feature_mode": "segmented",
+  "node_input_dim": 576,
+  "graph_method": "combined",
+  "similarity_source": "standardized_statistical_node_features",
+  "similarity_metric": "euclidean",
+  "k": 6,
+  "sigma": null,
+  "epochs": 100,
+  "batch_size": 8,
+  "learning_rate": 0.001,
+  "weight_decay": 0.0001,
+  "seed": 42,
+  "hidden_dim": 64,
+  "gnn_layers": 2,
+  "gat_heads": 4,
+  "dropout": 0.3,
+  "class_names": [
+    "anger",
+    "disgust",
+    "fear",
+    "happy",
+    "neutral",
+    "sad"
+  ],
+  "train_size": 4167,
+  "eval_size": 1042,
+  "test_size": 2233,
+  "device": "cuda",
+  "checkpoint_selection": "highest eval macro-F1; no early stopping"
+}

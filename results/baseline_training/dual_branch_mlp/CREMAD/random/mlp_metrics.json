@@ -1,0 +1,32 @@
+{
+  "experiment": "dual_branch_mlp",
+  "model": "DualBranchMLP",
+  "feature_types": [
+    "MFCC",
+    "MFMC"
+  ],
+  "feature_mode": "full",
+  "dataset": "CREMAD",
+  "strategy": "random",
+  "class_names": [
+    "anger",
+    "disgust",
+    "fear",
+    "happy",
+    "neutral",
+    "sad"
+  ],
+  "train_size": 4167,
+  "eval_size": 1042,
+  "test_size": 2233,
+  "epochs_completed": 100,
+  "test_accuracy": 0.5691894312583968,
+  "test_macro_f1": 0.5691865319290905,
+  "test_weighted_f1": 0.5696931482254959,
+  "batch_size": 64,
+  "optimizer": "Adam",
+  "learning_rate": 0.001,
+  "weight_decay": 0.0001,
+  "seed": 42,
+  "device": "cuda"
+}

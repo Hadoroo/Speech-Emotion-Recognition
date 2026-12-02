@@ -1,0 +1,33 @@
+{
+  "dataset": "CREMAD",
+  "strategy": "random",
+  "gnn_type": "gcn_gat",
+  "epochs": 100,
+  "batch_size": 8,
+  "learning_rate": 0.001,
+  "weight_decay": 0.0001,
+  "seed": 42,
+  "graph": {
+    "method": "combined",
+    "similarity_source": "current_cnn_embedding",
+    "similarity_metric": "euclidean",
+    "k": 6,
+    "sigma": null,
+    "undirected": true,
+    "temporal_edge_weight": 1.0,
+    "similarity_edge_weight": 1.0
+  },
+  "class_names": [
+    "anger",
+    "disgust",
+    "fear",
+    "happy",
+    "neutral",
+    "sad"
+  ],
+  "train_size": 4167,
+  "eval_size": 1042,
+  "test_size": 2233,
+  "device": "cuda",
+  "checkpoint_selection": "highest eval macro-F1; no early stopping"
+}

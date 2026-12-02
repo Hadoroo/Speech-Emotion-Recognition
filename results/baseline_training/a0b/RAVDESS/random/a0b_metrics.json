@@ -1,0 +1,28 @@
+{
+    "experiment": "a0b",
+    "feature_type": "MFMC",
+    "feature_mode": "full",
+    "dataset": "RAVDESS",
+    "strategy": "random",
+    "class_names": [
+        "anger",
+        "calm",
+        "disgust",
+        "fear",
+        "happy",
+        "neutral",
+        "sad",
+        "surprise"
+    ],
+    "train_size": 1008,
+    "test_size": 432,
+    "test_accuracy": 0.5300925925925926,
+    "test_macro_f1": 0.519340786451894,
+    "epochs": 100,
+    "batch_size": 64,
+    "optimizer": "Adam",
+    "learning_rate": 0.001,
+    "weight_decay": 0.0001,
+    "seed": 42,
+    "device": "cuda"
+}
