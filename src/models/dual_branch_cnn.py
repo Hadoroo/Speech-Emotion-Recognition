@@ -5,147 +5,217 @@ import torch.nn as nn
 
 
 class CNNEmbeddingBranch(nn.Module):
+    """CNN feature extractor for one acoustic feature type."""
+
     def __init__(self, input_dim: int = 288):
         super().__init__()
+
         if input_dim < 16:
-            raise ValueError("input_dim must be >= 16 for four pooling blocks.")
+            raise ValueError("input_dim must be >= 16.")
 
         self.input_dim = input_dim
+
         self.features = nn.Sequential(
-            nn.Conv1d(1, 8, kernel_size=5, stride=1, padding="same"),
+            nn.Conv1d(1, 8, kernel_size=5, padding="same"),
             nn.BatchNorm1d(8),
             nn.ReLU(),
-            nn.MaxPool1d(kernel_size=2, stride=2),
+            nn.MaxPool1d(2, 2),
 
-            nn.Conv1d(8, 16, kernel_size=5, stride=1, padding="same"),
+            nn.Conv1d(8, 16, kernel_size=5, padding="same"),
             nn.BatchNorm1d(16),
             nn.ReLU(),
-            nn.MaxPool1d(kernel_size=2, stride=2),
+            nn.MaxPool1d(2, 2),
 
-            nn.Conv1d(16, 32, kernel_size=5, stride=1, padding="same"),
+            nn.Conv1d(16, 32, kernel_size=5, padding="same"),
             nn.BatchNorm1d(32),
             nn.ReLU(),
-            nn.MaxPool1d(kernel_size=2, stride=2),
+            nn.MaxPool1d(2, 2),
 
-            nn.Conv1d(32, 64, kernel_size=5, stride=1, padding="same"),
+            nn.Conv1d(32, 64, kernel_size=5, padding="same"),
             nn.BatchNorm1d(64),
             nn.ReLU(),
-            nn.MaxPool1d(kernel_size=2, stride=2),
+            nn.MaxPool1d(2, 2),
         )
+        
+        with torch.no_grad():
+            dummy = torch.zeros(1, 1, input_dim)
+            output = self.features(dummy)
+            flattened_dim = output.flatten(start_dim=1).shape[1]
 
         flattened_dim = 64 * (input_dim // 16)
+
         self.fc1 = nn.Linear(flattened_dim, 120)
         self.relu1 = nn.ReLU()
-        self.dropout = nn.Dropout(p=0.50)
+        self.dropout = nn.Dropout(0.50)
+
         self.fc2 = nn.Linear(120, 60)
         self.relu2 = nn.ReLU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.ndim == 2:
-            if x.shape[1] != self.input_dim:
-                raise ValueError(
-                    f"Expected input dimension {self.input_dim}, got {x.shape[1]}."
-                )
-            x = x.unsqueeze(1)
-        elif x.ndim == 3:
-            if x.shape[1] != 1 or x.shape[2] != self.input_dim:
-                raise ValueError(
-                    f"Expected (B, 1, {self.input_dim}), got {tuple(x.shape)}."
-                )
-        else:
+        """
+        Input:  (N, input_dim)
+        Output: (N, 60)
+        """
+
+        if x.ndim != 2 or x.shape[1] != self.input_dim:
             raise ValueError(
-                f"Expected (B, {self.input_dim}) or "
-                f"(B, 1, {self.input_dim}), got {tuple(x.shape)}."
+                f"Expected (N, {self.input_dim}), "
+                f"got {tuple(x.shape)}."
             )
 
+        x = x.unsqueeze(1)
         x = self.features(x)
         x = torch.flatten(x, start_dim=1)
+
         x = self.relu1(self.fc1(x))
         x = self.dropout(x)
         x = self.relu2(self.fc2(x))
+
         return x
 
 
 class DualBranchCNN(nn.Module):
+    """
+    Shared dual-branch CNN for:
 
-    def __init__(self, num_classes: int, input_dim: int = 288):
+    1. CNN + MLP baseline
+    2. CNN + GNN proposed architecture
+
+    Each branch produces 60D.
+    Concatenated embedding produces 120D.
+    """
+
+    def __init__(
+        self,
+        input_dim: int = 288,
+        num_classes: int | None = None,
+        classifier_hidden_dims: tuple[int, ...] = (30, 15),
+        classifier_dropout: float = 0.20,
+    ):
         super().__init__()
+
         self.input_dim = input_dim
-        self.mfcc_branch = CNNEmbeddingBranch(input_dim=input_dim)
-        self.mfmc_branch = CNNEmbeddingBranch(input_dim=input_dim)
+        self.output_dim = 120
 
-        self.fc3 = nn.Linear(120, 30)
-        self.relu3 = nn.ReLU()
-        self.dropout3 = nn.Dropout(p=0.20)
+        self.mfcc_branch = CNNEmbeddingBranch(input_dim)
+        self.mfmc_branch = CNNEmbeddingBranch(input_dim)
 
-        self.fc4 = nn.Linear(30, 15)
-        self.relu4 = nn.ReLU()
-        self.dropout4 = nn.Dropout(p=0.20)
+        # Optional MLP classification head.
+        self.classifier = None
 
-        self.fc5 = nn.Linear(15, num_classes)
+        if num_classes is not None:
+            if num_classes < 2:
+                raise ValueError("num_classes must be >= 2.")
+
+            layers = []
+            in_dim = self.output_dim
+
+            for hidden_dim in classifier_hidden_dims:
+                if hidden_dim < 1:
+                    raise ValueError("Hidden dimensions must be positive.")
+
+                layers.extend([
+                    nn.Linear(in_dim, hidden_dim),
+                    nn.ReLU(),
+                    nn.Dropout(classifier_dropout),
+                ])
+                in_dim = hidden_dim
+
+            layers.append(nn.Linear(in_dim, num_classes))
+            self.classifier = nn.Sequential(*layers)
 
     def extract_embeddings(
         self,
         mfcc: torch.Tensor,
         mfmc: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return separate branch embeddings; classification head is bypassed."""
+    ) -> torch.Tensor:
+        """
+        Extract fused embeddings.
+
+        Accepted inputs:
+            (B, 288)       : full utterance features
+            (N, 288)       : segment features
+            (B, S, 288)    : batched segmented features
+
+        Outputs:
+            (B, 120)
+            (N, 120)
+            (B, S, 120)
+        """
+
         if mfcc.shape != mfmc.shape:
             raise ValueError(
-                f"MFCC and MFMC shapes must match; got "
-                f"{tuple(mfcc.shape)} and {tuple(mfmc.shape)}."
+                "MFCC and MFMC shapes must match."
             )
 
         if mfcc.ndim == 2:
-            return self.mfcc_branch(mfcc), self.mfmc_branch(mfmc)
+            mfcc_emb = self.mfcc_branch(mfcc)
+            mfmc_emb = self.mfmc_branch(mfmc)
 
-        if mfcc.ndim == 3:
+        elif mfcc.ndim == 3:
             batch_size, num_segments, feature_dim = mfcc.shape
+
             if feature_dim != self.input_dim:
                 raise ValueError(
-                    f"Expected final dimension {self.input_dim}, got {feature_dim}."
+                    f"Expected final dimension {self.input_dim}."
                 )
 
-            mfcc_flat = mfcc.reshape(batch_size * num_segments, feature_dim)
-            mfmc_flat = mfmc.reshape(batch_size * num_segments, feature_dim)
+            mfcc_flat = mfcc.reshape(
+                batch_size * num_segments, feature_dim
+            )
+            mfmc_flat = mfmc.reshape(
+                batch_size * num_segments, feature_dim
+            )
 
             mfcc_emb = self.mfcc_branch(mfcc_flat)
             mfmc_emb = self.mfmc_branch(mfmc_flat)
 
-            return (
-                mfcc_emb.reshape(batch_size, num_segments, 60),
-                mfmc_emb.reshape(batch_size, num_segments, 60),
+            mfcc_emb = mfcc_emb.reshape(
+                batch_size, num_segments, 60
+            )
+            mfmc_emb = mfmc_emb.reshape(
+                batch_size, num_segments, 60
             )
 
-        raise ValueError(
-            "Expected full inputs (B, 288) or segmented inputs (B, N, 288)."
+        else:
+            raise ValueError(
+                "Expected 2D or 3D input tensors."
+            )
+
+        return torch.cat(
+            [mfcc_emb, mfmc_emb],
+            dim=-1
         )
 
     def forward(
         self,
         mfcc: torch.Tensor,
         mfmc: torch.Tensor,
-        return_embeddings: bool = False,
+        classify: bool = False,
     ):
         """
-        Supervised training forward.
-        Fusion for training is concatenation, as in the reference architecture.
-        """
-        mfcc_embedding, mfmc_embedding = self.extract_embeddings(mfcc, mfmc)
+        classify=False:
+            Return CNN embeddings.
 
-        # Classification is utterance-level; segmented tensors are not accepted
-        # by this forward path. Segmented data is for later embedding extraction.
-        if mfcc_embedding.ndim != 2:
-            raise ValueError(
-                "forward() for supervised classification expects full inputs "
-                "(B, 288). Use extract_embeddings() for segmented inputs."
+        classify=True:
+            Return utterance-level classification logits.
+            Requires a configured MLP classifier and 2D inputs.
+        """
+
+        embeddings = self.extract_embeddings(mfcc, mfmc)
+
+        if not classify:
+            return embeddings
+
+        if self.classifier is None:
+            raise RuntimeError(
+                "Classifier is not configured. "
+                "Set num_classes during initialization."
             )
 
-        fused = torch.cat((mfcc_embedding, mfmc_embedding), dim=1)  # (B, 120)
-        x = self.dropout3(self.relu3(self.fc3(fused)))
-        x = self.dropout4(self.relu4(self.fc4(x)))
-        logits = self.fc5(x)
+        if embeddings.ndim != 2:
+            raise ValueError(
+                "Classification requires 2D utterance-level inputs."
+            )
 
-        if return_embeddings:
-            return logits, mfcc_embedding, mfmc_embedding
-        return logits
+        return self.classifier(embeddings)

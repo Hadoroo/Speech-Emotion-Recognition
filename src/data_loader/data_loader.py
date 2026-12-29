@@ -1,27 +1,24 @@
-
 from __future__ import annotations
 
 import argparse
 import csv
 from pathlib import Path
-from typing import Sequence
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset, TensorDataset
+from torch.utils.data import DataLoader, Dataset
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SPLIT_ROOT = PROJECT_ROOT / "dataset" / "splits"
-DEFAULT_FEATURE_ROOT = PROJECT_ROOT / "dataset" / "features" / "statistic"
+DEFAULT_FEATURE_ROOT = PROJECT_ROOT / "dataset" / "features"
 
 SUPPORTED_DATASETS = ("CREMAD", "RAVDESS")
 SUPPORTED_STRATEGIES = ("random", "speaker_independent")
-SUPPORTED_FEATURE_MODES = ("full", "segmented")
 
 
 # ---------------------------------------------------------------------
-# Manifest dan label
+# Manifest, labels, and split validation
 # ---------------------------------------------------------------------
 
 def read_manifest(csv_path: Path) -> list[dict[str, str]]:
@@ -30,154 +27,129 @@ def read_manifest(csv_path: Path) -> list[dict[str, str]]:
 
     with csv_path.open("r", newline="", encoding="utf-8-sig") as file:
         reader = csv.DictReader(file)
-        if reader.fieldnames is None:
-            raise ValueError(f"CSV tidak memiliki header: {csv_path}")
-
         required = {"utterance_id", "emotion"}
-        missing = required - set(reader.fieldnames)
-        if missing:
+        if reader.fieldnames is None or not required.issubset(reader.fieldnames):
             raise ValueError(
-                f"Kolom {sorted(missing)} tidak ditemukan di {csv_path}; "
-                f"kolom tersedia: {reader.fieldnames}"
+                f"Manifest harus memiliki kolom {sorted(required)}: {csv_path}"
             )
 
-        rows = [
-            {
-                "utterance_id": row["utterance_id"].strip(),
-                "emotion": row["emotion"].strip(),
-            }
-            for row in reader
-        ]
+        rows = []
+        for row in reader:
+            utterance_id = row["utterance_id"].strip()
+            emotion = row["emotion"].strip()
+            if not utterance_id or not emotion:
+                raise ValueError(f"utterance_id/emotion kosong: {csv_path}")
+            rows.append({
+                "utterance_id": utterance_id,
+                "emotion": emotion,
+                "speaker_id": row.get("speaker_id", "").strip(),
+            })
 
     if not rows:
         raise ValueError(f"Manifest kosong: {csv_path}")
-    if any(not row["utterance_id"] or not row["emotion"] for row in rows):
-        raise ValueError(f"Ada utterance_id atau emotion kosong: {csv_path}")
-
     ids = [row["utterance_id"] for row in rows]
     if len(ids) != len(set(ids)):
-        raise ValueError(f"Ada utterance_id duplikat: {csv_path}")
+        raise ValueError(f"utterance_id duplikat: {csv_path}")
     return rows
 
 
-def validate_train_test(train_rows, test_rows) -> None:
-    train_ids = {row["utterance_id"] for row in train_rows}
-    test_ids = {row["utterance_id"] for row in test_rows}
-    overlap = train_ids & test_ids
-    if overlap:
-        raise ValueError(
-            f"Data leakage: {len(overlap)} utterance ada di train dan test. "
-            f"Contoh: {sorted(overlap)[:5]}"
-        )
+def validate_splits(train_rows, eval_rows, test_rows) -> None:
+    split_ids = {
+        "train": {r["utterance_id"] for r in train_rows},
+        "eval": {r["utterance_id"] for r in eval_rows},
+        "test": {r["utterance_id"] for r in test_rows},
+    }
+    names = list(split_ids)
+    for i, first in enumerate(names):
+        for second in names[i + 1:]:
+            overlap = split_ids[first] & split_ids[second]
+            if overlap:
+                raise ValueError(
+                    f"Data leakage: {len(overlap)} utterance overlap "
+                    f"antara {first} dan {second}."
+                )
 
 
-def make_label_mapping(train_rows, test_rows):
-    class_names = sorted(
-        {row["emotion"] for row in train_rows}
-        | {row["emotion"] for row in test_rows}
-    )
+def make_label_mapping(train_rows, eval_rows, test_rows):
+    class_names = sorted({
+        row["emotion"]
+        for rows in (train_rows, eval_rows, test_rows)
+        for row in rows
+    })
     if len(class_names) < 2:
         raise ValueError(f"Jumlah kelas kurang dari dua: {class_names}")
     return class_names, {name: i for i, name in enumerate(class_names)}
 
 
 # ---------------------------------------------------------------------
-# Pembacaan fitur
+# Feature loading and train-only normalization
 # ---------------------------------------------------------------------
 
 def feature_file_path(
     feature_root: Path,
-    feature_mode: str,
-    feature_type: str,
     dataset: str,
     utterance_id: str,
 ) -> Path:
-    relative_id = Path(utterance_id).with_suffix(".npz")
     return (
         feature_root
-        / feature_mode
-        / feature_type.upper()
+        / "mfcc_segmented"
         / dataset.upper()
-        / relative_id
+        / Path(utterance_id).with_suffix(".npz")
     )
 
 
-def load_feature(path: Path, feature_mode: str) -> np.ndarray:
+
+def load_segmented_mfcc(path: Path) -> np.ndarray:
     if not path.is_file():
-        raise FileNotFoundError(f"File fitur tidak ditemukan: {path}")
+        raise FileNotFoundError(f"File MFCC tidak ditemukan: {path}")
 
     with np.load(path, allow_pickle=False) as archive:
-        if "features" not in archive:
-            raise KeyError(f"Key 'features' tidak ditemukan: {path}")
-        values = np.asarray(archive["features"], dtype=np.float32)
+        if "mfcc" not in archive:
+            raise KeyError(f"Key 'mfcc' tidak ditemukan: {path}")
 
-    if feature_mode == "full":
-        if values.ndim != 1 or values.shape[0] < 1:
-            raise ValueError(
-                f"Fitur full harus berbentuk (D,), ditemukan {values.shape}: {path}"
-            )
-    else:
-        if values.ndim != 2 or values.shape[0] < 1 or values.shape[1] < 1:
-            raise ValueError(
-                "Fitur segmented harus berbentuk (N_segments, D), "
-                f"ditemukan {values.shape}: {path}"
-            )
+        values = np.asarray(archive["mfcc"], dtype=np.float32)
+
+    # (jumlah_segmen, n_mfcc, n_frames)
+    if values.ndim != 3 or any(dim < 1 for dim in values.shape):
+        raise ValueError(
+            "MFCC segmented harus berbentuk "
+            "(N_segments, n_mfcc, n_frames), "
+            f"ditemukan {values.shape}: {path}"
+        )
 
     if not np.isfinite(values).all():
-        raise ValueError(f"Fitur mengandung NaN/Inf: {path}")
+        raise ValueError(f"MFCC mengandung NaN/Inf: {path}")
+
     return values
 
 
-def load_feature_collection(
-    rows,
-    feature_type: str,
-    dataset: str,
-    feature_mode: str,
-    feature_root: Path,
-    label_to_id: dict[str, int],
-):
-    features = []
-    labels = []
-
+def load_split(rows, dataset, feature_root, label_to_id):
+    features, labels, utterance_ids, speaker_ids = [], [], [], []
     for row in rows:
-        path = feature_file_path(
-            feature_root,
-            feature_mode,
-            feature_type,
-            dataset,
-            row["utterance_id"],
-        )
-        features.append(load_feature(path, feature_mode))
+        path = feature_file_path(feature_root, dataset, row["utterance_id"])
+        features.append(load_segmented_mfcc(path))
         labels.append(label_to_id[row["emotion"]])
-
-    return features, np.asarray(labels, dtype=np.int64)
-
-
-# ---------------------------------------------------------------------
-# Standardisasi
-# ---------------------------------------------------------------------
-
-def fit_full_standardizer(features: Sequence[np.ndarray]):
-    """Fit mean/std dari seluruh utterance training, per dimensi fitur."""
-    matrix = np.stack(features).astype(np.float32)
-    mean = matrix.mean(axis=0, dtype=np.float64).astype(np.float32)
-    std = matrix.std(axis=0, dtype=np.float64).astype(np.float32)
-    std[std < 1e-8] = 1.0
-    return mean, std
+        utterance_ids.append(row["utterance_id"])
+        speaker_ids.append(row["speaker_id"])
+    return (
+        features,
+        np.asarray(labels, dtype=np.int64),
+        utterance_ids,
+        speaker_ids,
+    )
 
 
-def fit_segmented_standardizer(segment_list: Sequence[np.ndarray]):
+def fit_mfcc_standardizer(train_features):
     """
-    Fit mean/std dengan kontribusi setara per utterance.
-
-    Setiap utterance berkontribusi sama terhadap momen pertama dan kedua,
-    terlepas dari jumlah segmennya.
+    Fit mean/std per koefisien MFCC dan frame.
+    Setiap utterance diberi kontribusi sama, terlepas dari jumlah segmennya.
+    Statistik hanya dihitung dari subset train.
     """
-    utterance_means = np.stack([x.mean(axis=0) for x in segment_list])
-    utterance_second_moments = np.stack([(x ** 2).mean(axis=0) for x in segment_list])
+    utterance_means = np.stack([x.mean(axis=0) for x in train_features])
+    utterance_second = np.stack([(x ** 2).mean(axis=0) for x in train_features])
 
     mean64 = utterance_means.mean(axis=0, dtype=np.float64)
-    second64 = utterance_second_moments.mean(axis=0, dtype=np.float64)
+    second64 = utterance_second.mean(axis=0, dtype=np.float64)
     variance = np.maximum(second64 - mean64 ** 2, 0.0)
 
     mean = mean64.astype(np.float32)
@@ -186,283 +158,299 @@ def fit_segmented_standardizer(segment_list: Sequence[np.ndarray]):
     return mean, std
 
 
-def apply_standardizer(values: np.ndarray, mean: np.ndarray, std: np.ndarray):
-    result = ((values - mean) / std).astype(np.float32)
-    if not np.isfinite(result).all():
-        raise ValueError("Hasil standardisasi mengandung NaN/Inf.")
-    return result
+def normalize_split(features, mean, std):
+    normalized = []
+    for values in features:
+        x = ((values - mean[None, :, :]) / std[None, :, :]).astype(np.float32)
+        if not np.isfinite(x).all():
+            raise ValueError("Hasil standardisasi mengandung NaN/Inf.")
+        normalized.append(x)
+    return normalized
 
 
 # ---------------------------------------------------------------------
-# Dataset dan collate untuk full / segmented
+# Segment-level dataset: Paper CNN and CNN embedding extraction
 # ---------------------------------------------------------------------
 
-class SegmentedFeatureDataset(Dataset):
-    """Satu item dataset mewakili satu utterance dengan N segmen."""
+class SegmentDataset(Dataset):
+    """
+    Satu item = satu segmen audio.
+    Cocok untuk training Paper CNN dan ekstraksi embedding per segmen.
+    """
 
-    def __init__(self, feature_lists, labels):
-        self.feature_lists = feature_lists
+    def __init__(self, features, labels, utterance_ids, speaker_ids):
+        self.x = []
+        self.y = []
+        self.utterance_index = []
+        self.segment_index = []
+        self.utterance_ids = utterance_ids
+        self.speaker_ids = speaker_ids
+
+        for utt_index, (segments, label) in enumerate(zip(features, labels)):
+            for seg_index, segment in enumerate(segments):
+                # CNN input: (1, n_mfcc, n_frames)
+                self.x.append(segment[None, :, :])
+                self.y.append(int(label))
+                self.utterance_index.append(utt_index)
+                self.segment_index.append(seg_index)
+
+        if not self.x:
+            raise ValueError("Tidak ada segmen untuk membentuk SegmentDataset.")
+
+        self.x = np.stack(self.x).astype(np.float32)
+        self.y = np.asarray(self.y, dtype=np.int64)
+        self.utterance_index = np.asarray(self.utterance_index, dtype=np.int64)
+        self.segment_index = np.asarray(self.segment_index, dtype=np.int64)
+
+    def __len__(self):
+        return len(self.y)
+
+    def __getitem__(self, index):
+        utt_index = int(self.utterance_index[index])
+        return {
+            "mfcc": torch.from_numpy(self.x[index]),
+            "label": torch.tensor(self.y[index], dtype=torch.long),
+            "utterance_index": torch.tensor(utt_index, dtype=torch.long),
+            "segment_index": torch.tensor(
+                self.segment_index[index], dtype=torch.long
+            ),
+            "utterance_id": self.utterance_ids[utt_index],
+            "speaker_id": self.speaker_ids[utt_index],
+        }
+
+
+# ---------------------------------------------------------------------
+# Utterance-level dataset: graph construction
+# ---------------------------------------------------------------------
+
+class UtteranceGraphDataset(Dataset):
+    """Satu item = satu utterance; setiap segmen nantinya menjadi satu node."""
+
+    def __init__(self, features, labels, utterance_ids, speaker_ids):
+        self.features = features
         self.labels = labels
+        self.utterance_ids = utterance_ids
+        self.speaker_ids = speaker_ids
 
-        n_items = len(labels)
-        if any(len(items) != n_items for items in feature_lists):
-            raise ValueError("Jumlah utterance antar jenis fitur tidak sama.")
+        n = len(labels)
+        if not (len(features) == len(utterance_ids) == len(speaker_ids) == n):
+            raise ValueError("Jumlah fitur, label, dan metadata tidak sama.")
 
-        for item_idx in range(n_items):
-            shapes = [items[item_idx].shape for items in feature_lists]
-            segment_counts = [shape[0] for shape in shapes]
-            if len(set(segment_counts)) != 1:
-                raise ValueError(
-                    f"Jumlah segmen antar fitur tidak sama pada item {item_idx}: "
-                    f"{segment_counts}"
-                )
+        shapes = {tuple(x.shape[1:]) for x in features}
+        if len(shapes) != 1:
+            raise ValueError(
+                f"Ukuran MFCC per segmen tidak seragam: {sorted(shapes)}"
+            )
 
     def __len__(self):
         return len(self.labels)
 
     def __getitem__(self, index):
-        tensors = tuple(
-            torch.from_numpy(items[index]) for items in self.feature_lists
-        )
-        return (*tensors, int(self.labels[index]))
+        # (N_segments, 1, n_mfcc, n_frames)
+        mfcc = torch.from_numpy(self.features[index]).unsqueeze(1)
+        return {
+            "mfcc": mfcc,
+            "label": int(self.labels[index]),
+            "utterance_id": self.utterance_ids[index],
+            "speaker_id": self.speaker_ids[index],
+        }
 
 
-def segmented_collate(batch):
-    """
-    Meratakan sumbu segmen dari utterance dalam batch.
-    group_ids mempertahankan identitas utterance asal setiap segmen.
-    """
-    num_features = len(batch[0]) - 1
-    feature_parts = [[] for _ in range(num_features)]
-    segment_labels = []
-    group_ids = []
+def graph_collate(batch):
+    """Flatten segmen dalam batch, sambil menyimpan pemetaan graph asal."""
+    mfcc_parts = []
+    segment_labels, group_ids, segment_indices = [], [], []
+    utterance_labels, utterance_ids, speaker_ids, node_counts = [], [], [], []
 
-    for group_id, item in enumerate(batch):
-        feature_tensors = item[:num_features]
-        label = item[-1]
+    for graph_id, item in enumerate(batch):
+        x = item["mfcc"]
+        n_segments = x.shape[0]
+        mfcc_parts.append(x)
+        segment_labels.extend([item["label"]] * n_segments)
+        group_ids.extend([graph_id] * n_segments)
+        segment_indices.extend(range(n_segments))
+        utterance_labels.append(item["label"])
+        utterance_ids.append(item["utterance_id"])
+        speaker_ids.append(item["speaker_id"])
+        node_counts.append(n_segments)
 
-        segment_count = feature_tensors[0].shape[0]
-        for feature_index, tensor in enumerate(feature_tensors):
-            if tensor.shape[0] != segment_count:
-                raise ValueError("Jumlah segmen antar fitur tidak sama.")
-            feature_parts[feature_index].append(tensor)
-
-        segment_labels.extend([label] * segment_count)
-        group_ids.extend([group_id] * segment_count)
-
-    flattened_features = tuple(
-        torch.cat(parts, dim=0) for parts in feature_parts
-    )
-    return (
-        *flattened_features,
-        torch.tensor(segment_labels, dtype=torch.long),
-        torch.tensor(group_ids, dtype=torch.long),
-        len(batch),
-    )
+    return {
+        "mfcc": torch.cat(mfcc_parts, dim=0),
+        "segment_labels": torch.tensor(segment_labels, dtype=torch.long),
+        "group_ids": torch.tensor(group_ids, dtype=torch.long),
+        "segment_indices": torch.tensor(segment_indices, dtype=torch.long),
+        "utterance_labels": torch.tensor(utterance_labels, dtype=torch.long),
+        "utterance_ids": utterance_ids,
+        "speaker_ids": speaker_ids,
+        "node_counts": torch.tensor(node_counts, dtype=torch.long),
+        "num_graphs": len(batch),
+    }
 
 
 # ---------------------------------------------------------------------
-# API utama
+# Main factory: both loader types share identical data and scaler
 # ---------------------------------------------------------------------
 
-def create_dataloaders(
-    feature_types: Sequence[str],
-    feature_mode: str,
+def create_ser_dataloaders(
     dataset: str,
     strategy: str,
-    batch_size: int = 64,
+    segment_batch_size: int = 64,
+    graph_batch_size: int = 16,
     split_root: Path = DEFAULT_SPLIT_ROOT,
     feature_root: Path = DEFAULT_FEATURE_ROOT,
     num_workers: int = 0,
 ):
-    if isinstance(feature_types, str):
-        feature_types = [feature_types]
-    feature_types = [name.upper() for name in feature_types]
+    """
+    Return:
+      loaders["segment"]["train"|"eval"|"test"]
+          Batch of segments for Paper CNN / CNN embedding.
+      loaders["graph"]["train"|"eval"|"test"]
+          Batch of utterances, with segment-to-graph mapping.
 
-    if not feature_types:
-        raise ValueError("feature_types tidak boleh kosong.")
-    if len(set(feature_types)) != len(feature_types):
-        raise ValueError("feature_types tidak boleh berisi nama duplikat.")
-
-    feature_mode = feature_mode.lower()
+    Kedua mode memakai manifest, label mapping, MFCC normalization,
+    dan split yang sama.
+    """
     dataset = dataset.upper()
     strategy = strategy.lower()
 
-    if feature_mode not in SUPPORTED_FEATURE_MODES:
-        raise ValueError(f"feature_mode harus salah satu dari {SUPPORTED_FEATURE_MODES}")
     if dataset not in SUPPORTED_DATASETS:
         raise ValueError(f"dataset harus salah satu dari {SUPPORTED_DATASETS}")
     if strategy not in SUPPORTED_STRATEGIES:
         raise ValueError(f"strategy harus salah satu dari {SUPPORTED_STRATEGIES}")
-    if batch_size < 1:
-        raise ValueError("batch_size harus minimal 1.")
+    if segment_batch_size < 1 or graph_batch_size < 1:
+        raise ValueError("Ukuran batch harus minimal 1.")
+    if num_workers < 0:
+        raise ValueError("num_workers tidak boleh negatif.")
 
     split_dir = Path(split_root) / dataset / strategy
-    train_rows = read_manifest(split_dir / "train.csv")
-    test_rows = read_manifest(split_dir / "test.csv")
-    validate_train_test(train_rows, test_rows)
+    rows = {
+        "train": read_manifest(split_dir / "train.csv"),
+        "eval": read_manifest(split_dir / "eval.csv"),
+        "test": read_manifest(split_dir / "test.csv"),
+    }
+    validate_splits(rows["train"], rows["eval"], rows["test"])
 
-    class_names, label_to_id = make_label_mapping(train_rows, test_rows)
-    feature_root = Path(feature_root)
+    class_names, label_to_id = make_label_mapping(
+        rows["train"], rows["eval"], rows["test"]
+    )
 
-    train_feature_lists = []
-    test_feature_lists = []
-    y_train = None
-    y_test = None
-    scaler_metadata = {}
-
-    for feature_type in feature_types:
-        train_features, current_y_train = load_feature_collection(
-            train_rows, feature_type, dataset, feature_mode,
-            feature_root, label_to_id
+    raw = {
+        name: load_split(
+            split_rows, dataset, Path(feature_root), label_to_id
         )
-        test_features, current_y_test = load_feature_collection(
-            test_rows, feature_type, dataset, feature_mode,
-            feature_root, label_to_id
+        for name, split_rows in rows.items()
+    }
+
+    all_shapes = {
+        tuple(x.shape[1:])
+        for split_data in raw.values()
+        for x in split_data[0]
+    }
+    if len(all_shapes) != 1:
+        raise ValueError(
+            f"Dimensi MFCC per segmen tidak konsisten: {sorted(all_shapes)}"
         )
 
-        if y_train is None:
-            y_train = current_y_train
-            y_test = current_y_test
-        elif not np.array_equal(y_train, current_y_train) or not np.array_equal(
-            y_test, current_y_test
-        ):
-            raise RuntimeError("Urutan label antar jenis fitur tidak konsisten.")
+    mean, std = fit_mfcc_standardizer(raw["train"][0])
 
-        if feature_mode == "full":
-            train_shapes = {x.shape for x in train_features}
-            test_shapes = {x.shape for x in test_features}
-            if len(train_shapes | test_shapes) != 1:
-                raise ValueError(
-                    f"Dimensi {feature_type} tidak konsisten: "
-                    f"{sorted(train_shapes | test_shapes)}"
-                )
-            mean, std = fit_full_standardizer(train_features)
-        else:
-            train_dims = {x.shape[1] for x in train_features}
-            test_dims = {x.shape[1] for x in test_features}
-            if len(train_dims | test_dims) != 1:
-                raise ValueError(
-                    f"Dimensi fitur segmented {feature_type} tidak konsisten: "
-                    f"{train_dims | test_dims}"
-                )
-            mean, std = fit_segmented_standardizer(train_features)
+    segment_loaders, graph_loaders = {}, {}
+    segment_counts = {}
 
-        train_features = [
-            apply_standardizer(x, mean, std) for x in train_features
-        ]
-        test_features = [
-            apply_standardizer(x, mean, std) for x in test_features
-        ]
+    for split_name, (features, labels, utterance_ids, speaker_ids) in raw.items():
+        features = normalize_split(features, mean, std)
+        segment_counts[split_name] = sum(len(x) for x in features)
 
-        train_feature_lists.append(train_features)
-        test_feature_lists.append(test_features)
-        scaler_metadata[feature_type] = {"mean": mean, "std": std}
+        segment_dataset = SegmentDataset(
+            features, labels, utterance_ids, speaker_ids
+        )
+        graph_dataset = UtteranceGraphDataset(
+            features, labels, utterance_ids, speaker_ids
+        )
 
-    if feature_mode == "full":
-        train_arrays = tuple(
-            np.stack(items).astype(np.float32) for items in train_feature_lists
-        ) + (y_train,)
-        test_arrays = tuple(
-            np.stack(items).astype(np.float32) for items in test_feature_lists
-        ) + (y_test,)
-
-        train_loader = DataLoader(
-            TensorDataset(*(torch.from_numpy(x) for x in train_arrays)),
-            batch_size=batch_size,
-            shuffle=True,
+        shuffle = split_name == "train"
+        segment_loaders[split_name] = DataLoader(
+            segment_dataset,
+            batch_size=segment_batch_size,
+            shuffle=shuffle,
             num_workers=num_workers,
             pin_memory=torch.cuda.is_available(),
             drop_last=False,
         )
-        test_loader = DataLoader(
-            TensorDataset(*(torch.from_numpy(x) for x in test_arrays)),
-            batch_size=batch_size,
-            shuffle=False,
+        graph_loaders[split_name] = DataLoader(
+            graph_dataset,
+            batch_size=graph_batch_size,
+            shuffle=shuffle,
             num_workers=num_workers,
             pin_memory=torch.cuda.is_available(),
-            drop_last=False,
-        )
-    else:
-        train_dataset = SegmentedFeatureDataset(train_feature_lists, y_train)
-        test_dataset = SegmentedFeatureDataset(test_feature_lists, y_test)
-
-        train_loader = DataLoader(
-            train_dataset,
-            batch_size=batch_size,
-            shuffle=True,
-            num_workers=num_workers,
-            pin_memory=torch.cuda.is_available(),
-            collate_fn=segmented_collate,
-            drop_last=False,
-        )
-        test_loader = DataLoader(
-            test_dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-            pin_memory=torch.cuda.is_available(),
-            collate_fn=segmented_collate,
+            collate_fn=graph_collate,
             drop_last=False,
         )
 
+    loaders = {
+        "segment": segment_loaders,
+        "graph": graph_loaders,
+    }
     metadata = {
-        "feature_types": feature_types,
-        "feature_mode": feature_mode,
         "dataset": dataset,
         "strategy": strategy,
         "class_names": class_names,
         "label_to_id": label_to_id,
-        "train_size": len(train_rows),
-        "test_size": len(test_rows),
-        "scaler": scaler_metadata,
+        "utterance_counts": {name: len(value) for name, value in rows.items()},
+        "segment_counts": segment_counts,
+        "mfcc_shape_per_segment": next(iter(all_shapes)),
+        "scaler": {"mean": mean, "std": std},
     }
-    return train_loader, test_loader, metadata
+    return loaders, metadata
 
-
-# ---------------------------------------------------------------------
-# CLI smoke test
-# ---------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(description="Smoke test universal SER DataLoader.")
-    parser.add_argument("--features", nargs="+", required=True,
-                        help="Contoh: MFCC atau MFCC MFMC")
-    parser.add_argument("--mode", choices=SUPPORTED_FEATURE_MODES, default="full")
+    parser = argparse.ArgumentParser(
+        description="Smoke test unified SER DataLoader (segment and graph)."
+    )
     parser.add_argument("--dataset", choices=SUPPORTED_DATASETS, default="CREMAD")
-    parser.add_argument("--strategy", choices=SUPPORTED_STRATEGIES, default="random")
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument(
+        "--strategy", choices=SUPPORTED_STRATEGIES, default="random"
+    )
+    parser.add_argument("--segment-batch-size", type=int, default=64)
+    parser.add_argument("--graph-batch-size", type=int, default=16)
     parser.add_argument("--split-root", type=Path, default=DEFAULT_SPLIT_ROOT)
     parser.add_argument("--feature-root", type=Path, default=DEFAULT_FEATURE_ROOT)
     args = parser.parse_args()
 
-    train_loader, test_loader, metadata = create_dataloaders(
-        feature_types=args.features,
-        feature_mode=args.mode,
+    loaders, metadata = create_ser_dataloaders(
         dataset=args.dataset,
         strategy=args.strategy,
-        batch_size=args.batch_size,
+        segment_batch_size=args.segment_batch_size,
+        graph_batch_size=args.graph_batch_size,
         split_root=args.split_root,
         feature_root=args.feature_root,
     )
 
-    print("DataLoader berhasil dibuat.")
-    print(f"Features : {metadata['feature_types']}")
-    print(f"Mode     : {metadata['feature_mode']}")
-    print(f"Dataset  : {metadata['dataset']}")
-    print(f"Strategy : {metadata['strategy']}")
-    print(f"Classes  : {metadata['class_names']}")
-    print(f"Train    : {metadata['train_size']} utterances")
-    print(f"Test     : {metadata['test_size']} utterances")
-    print(f"Batches  : train={len(train_loader)}, test={len(test_loader)}")
+    print("SER DataLoader berhasil dibuat.")
+    print(f"Dataset : {metadata['dataset']}")
+    print(f"Strategy: {metadata['strategy']}")
+    print(f"Classes : {metadata['class_names']}")
+    print(f"MFCC/segment: {metadata['mfcc_shape_per_segment']}")
+    print(f"Utterances: {metadata['utterance_counts']}")
+    print(f"Segments  : {metadata['segment_counts']}")
 
-    batch = next(iter(train_loader))
-    print("Batch tensor shapes:")
-    for index, tensor in enumerate(batch):
-        if torch.is_tensor(tensor):
-            print(f"  item_{index}: {tuple(tensor.shape)}")
+    segment_batch = next(iter(loaders["segment"]["train"]))
+    print("\nSegment batch:")
+    for key, value in segment_batch.items():
+        if torch.is_tensor(value):
+            print(f"  {key}: {tuple(value.shape)}")
+        elif key in ("utterance_id", "speaker_id"):
+            print(f"  {key}: {len(value)} values")
+
+    graph_batch = next(iter(loaders["graph"]["train"]))
+    print("\nGraph batch:")
+    for key, value in graph_batch.items():
+        if torch.is_tensor(value):
+            print(f"  {key}: {tuple(value.shape)}")
+        elif key in ("utterance_ids", "speaker_ids"):
+            print(f"  {key}: {len(value)} values")
         else:
-            print(f"  item_{index}: {tensor}")
+            print(f"  {key}: {value}")
 
 
 if __name__ == "__main__":
