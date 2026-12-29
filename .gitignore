@@ -1,2 +1,5 @@
-/dataset
-/venv
+dataset
+venv
+results
+reports
+src/models/checkpoints
